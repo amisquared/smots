@@ -24,6 +24,14 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/{device}/{rom_type}/{incr}", get(api_v1))
+        // The real v2 endpoint requested by the stock Updater.
+        .route("/api/v2/devices/{device}/builds", get(api_v2_device_builds))
+        // Official Flask config sets `strict_slashes = False`.
+        .route(
+            "/api/v2/devices/{device}/builds/",
+            get(api_v2_device_builds),
+        )
+        // Keep the older custom v2 route working for existing clients.
         .route("/api/v2/{device}/{rom_type}/{incr}", get(api_v2))
         .route(
             "/oem/{oem}/{codename}/{build_date}/{filename}",
@@ -52,37 +60,64 @@ struct LosQuery {
     version: Option<String>,
 }
 
-/// The LineageOS API has no OEM segment, so gather every build for the
-/// codename and filter by release type (`romtype`), case-insensitively.
-fn los_builds(state: &AppState, device: &str, rom_type: &str, query: &LosQuery) -> Vec<BuildEntry> {
-    let index = state.index.read().unwrap();
-    let mut builds: Vec<BuildEntry> = index
-        .values()
-        .flatten()
-        .filter(|b| b.codename.eq_ignore_ascii_case(device))
-        .filter(|b| los::matches_type(b, rom_type))
-        .filter(|b| {
-            query
-                .version
-                .as_deref()
-                .map(|v| b.version == v)
-                .unwrap_or(true)
-        })
-        .filter(|b| {
-            query
-                .after
-                .map(|after| los::datetime(b) > after)
-                .unwrap_or(true)
-        })
-        .cloned()
-        .collect();
-
+/// Newest first, matching the official backend's sort order.
+fn sort_builds(builds: &mut [BuildEntry]) {
     builds.sort_by(|a, b| {
         los::datetime(b)
             .cmp(&los::datetime(a))
             .then_with(|| a.filename.cmp(&b.filename))
     });
+}
+
+/// Every indexed build for a codename, regardless of release type. The stock
+/// Updater fetches this and filters `type` client-side.
+fn device_builds(state: &AppState, device: &str) -> Vec<BuildEntry> {
+    let index = state.index.read().unwrap();
+    let mut builds: Vec<BuildEntry> = index
+        .values()
+        .flatten()
+        .filter(|b| b.codename.eq_ignore_ascii_case(device))
+        .cloned()
+        .collect();
+    sort_builds(&mut builds);
     builds
+}
+
+/// The LineageOS API has no OEM segment, so gather every build for the
+/// codename and filter by release type (`romtype`), case-insensitively.
+fn los_builds(state: &AppState, device: &str, rom_type: &str, query: &LosQuery) -> Vec<BuildEntry> {
+    let mut builds = device_builds(state, device);
+    builds.retain(|b| los::matches_type(b, rom_type));
+    builds.retain(|b| {
+        query
+            .version
+            .as_deref()
+            .map(|v| b.version == v)
+            .unwrap_or(true)
+    });
+    builds.retain(|b| {
+        query
+            .after
+            .map(|after| los::datetime(b) > after)
+            .unwrap_or(true)
+    });
+    builds
+}
+
+/// Real v2 updater endpoint: `GET /api/v2/devices/{device}/builds`.
+///
+/// Returns all release types for the device as a top-level array, exactly like
+/// `download.lineageos.org`. The client compares each build's `type` against
+/// `ro.lineage.releasetype` itself.
+async fn api_v2_device_builds(
+    State(state): State<AppState>,
+    AxumPath(device): AxumPath<String>,
+) -> Response {
+    let updates: Vec<los::Update> = device_builds(&state, &device)
+        .iter()
+        .map(los::update_from_entry)
+        .collect();
+    Json(updates).into_response()
 }
 
 /// Current LineageOS Updater shape: top-level array with nested `files[]`.
@@ -92,10 +127,7 @@ async fn api_v2(
     Query(query): Query<LosQuery>,
 ) -> Response {
     let builds = los_builds(&state, &device, &rom_type, &query);
-    let updates: Vec<los::Update> = builds
-        .iter()
-        .map(|b| los::update_from_entry(b, &rom_type))
-        .collect();
+    let updates: Vec<los::Update> = builds.iter().map(los::update_from_entry).collect();
     Json(updates).into_response()
 }
 
@@ -107,10 +139,7 @@ async fn api_v1(
 ) -> Response {
     let builds = los_builds(&state, &device, &rom_type, &query);
     let response = los::LegacyResponse {
-        response: builds
-            .iter()
-            .map(|b| los::legacy_from_entry(b, &rom_type))
-            .collect(),
+        response: builds.iter().map(los::legacy_from_entry).collect(),
     };
     Json(response).into_response()
 }
@@ -314,6 +343,54 @@ mod tests {
         assert_eq!(legacy.response[0].filename, NIGHTLY);
         assert_eq!(legacy.response[0].romtype, "nightly");
         assert_eq!(legacy.response[0].version, "24.0");
+    }
+
+    #[tokio::test]
+    async fn serves_real_v2_device_builds() {
+        let (_dir, app) = setup();
+
+        let res = app
+            .clone()
+            .oneshot(get("/api/v2/devices/LH7n/builds"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updates: Vec<los::Update> = json(res).await;
+
+        // Both release types are returned; the client filters by `type`.
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].rom_type, "nightly");
+        assert_eq!(updates[1].rom_type, "snapshot");
+        assert_eq!(updates[0].date, "2026-12-02");
+        assert_eq!(updates[0].datetime, 1_796_169_600);
+        assert_eq!(updates[0].version, "24.0");
+
+        let file = &updates[0].files[0];
+        assert_eq!(file.filename, NIGHTLY);
+        assert_eq!(file.rom_type, "nightly");
+        assert_eq!(file.date, "2026-12-02");
+        assert_eq!(file.datetime, 1_796_169_600);
+        assert_eq!(file.filepath, format!("/oem/tecno/LH7n/20261202/{NIGHTLY}"));
+        assert!(!file.sha256.is_empty());
+        assert!(file.sha1.as_deref().is_some_and(|s| !s.is_empty()));
+
+        // Device lookup is case-insensitive, like the rest of the API.
+        let res = app
+            .clone()
+            .oneshot(get("/api/v2/devices/lh7n/builds"))
+            .await
+            .unwrap();
+        let updates: Vec<los::Update> = json(res).await;
+        assert_eq!(updates.len(), 2);
+
+        // Unknown device is an empty array, not 404.
+        let res = app
+            .oneshot(get("/api/v2/devices/nosuchdevice/builds"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updates: Vec<los::Update> = json(res).await;
+        assert!(updates.is_empty());
     }
 
     #[tokio::test]

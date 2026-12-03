@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha2::{Digest, Sha256};
+use sha1::{Digest as Sha1Digest, Sha1};
+use sha2::{Digest as Sha256Digest, Sha256};
 
 // <zip_path>.<ext>
 pub fn path_for(zip_path: &Path, ext: &str) -> PathBuf {
@@ -56,21 +57,36 @@ pub fn sha256(zip_path: &Path) -> io::Result<Option<String>> {
         .filter(|s| !s.is_empty()))
 }
 
-/// Streams the file through SHA-256. Used when no `.sha256sum` sidecar exists,
-/// so the LineageOS API can still return the required `sha256` field.
-pub fn file_sha256(zip_path: &Path) -> io::Result<String> {
+pub fn sha1(zip_path: &Path) -> io::Result<Option<String>> {
+    let raw = match read_sidecar(zip_path, "sha1sum")? {
+        Some(s) => Some(s),
+        None => read_sidecar(zip_path, "sha1")?,
+    };
+    Ok(raw
+        .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Streams the file once and returns `(sha256, sha1)`. Used when a sidecar is
+/// missing, so the LineageOS API can still return the required hashes.
+pub fn file_hashes(zip_path: &Path) -> io::Result<(String, String)> {
     let mut file = fs::File::open(zip_path)?;
-    let mut hasher = Sha256::new();
+    let mut sha256 = Sha256::new();
+    let mut sha1 = Sha1::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        sha256.update(&buf[..n]);
+        sha1.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok((hex(&sha256.finalize()), hex(&sha1.finalize())))
 }
 
 pub fn version(zip_path: &Path) -> io::Result<Option<String>> {

@@ -22,6 +22,8 @@ pub struct BuildEntry {
 
     pub size: u64,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub sha1: Option<String>,
     pub url: String,
 
     pub ota_type: Option<String>,
@@ -185,7 +187,10 @@ fn validate(e: &BuildEntry, parsed: &ParsedFilename) -> bool {
         ok = false;
     }
     if let Some(pre) = &e.pre_device
-        && pre != &e.codename
+        && !pre
+            .split(',')
+            .map(str::trim)
+            .any(|device| device.eq_ignore_ascii_case(&e.codename))
     {
         eprintln!("pre-device mismatch: dir={} meta={pre}", e.codename);
         ok = false;
@@ -239,7 +244,8 @@ fn load_or_scan(
         Ok(Some(cached))
             if cached.zip_mtime == mtime
                 && cached.build_date == build_date
-                && cached.sha256.is_some() =>
+                && cached.sha256.is_some()
+                && cached.sha1.is_some() =>
         {
             return Ok(cached);
         }
@@ -258,16 +264,17 @@ fn load_or_scan(
         .ok_or("zip path has no filename")?;
     let parsed = parse_filename(&filename).ok_or_else(|| format!("bad filename: {filename}"))?;
     let zmeta = metadata::from_zip(zip_path)?;
-    let sha256 = match sidecar::sha256(zip_path)? {
-        Some(hash) => Some(hash),
-        None => {
-            eprintln!(
-                "no sha256 sidecar for {}; computing it now",
-                zip_path.display()
-            );
-            Some(sidecar::file_sha256(zip_path)?)
-        }
-    };
+    let mut sha256 = sidecar::sha256(zip_path)?;
+    let mut sha1 = sidecar::sha1(zip_path)?;
+    if sha256.is_none() || sha1.is_none() {
+        eprintln!(
+            "missing hash sidecar for {}; computing hashes now",
+            zip_path.display()
+        );
+        let (computed_sha256, computed_sha1) = sidecar::file_hashes(zip_path)?;
+        sha256.get_or_insert(computed_sha256);
+        sha1.get_or_insert(computed_sha1);
+    }
     let size = fs::metadata(zip_path)?.len();
     let url = resolve_url(zip_path, cfg)?;
 
@@ -284,6 +291,7 @@ fn load_or_scan(
 
         size,
         sha256,
+        sha1,
         url,
 
         ota_type: zmeta.ota_type,
@@ -452,6 +460,23 @@ mod tests {
         let first = &first[&("tecno".to_string(), "LH7n".to_string())][0];
         let second = &second[&("tecno".to_string(), "LH7n".to_string())][0];
         assert_eq!(first.scanned_at, second.scanned_at);
+    }
+
+    #[test]
+    fn accepts_comma_separated_pre_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let date_dir = dir.path().join("xiaomi").join("alioth").join("20261202");
+        fs::create_dir_all(&date_dir).unwrap();
+        write_ota_zip(
+            &date_dir,
+            "lineage-24.0-20261202-nightly-alioth-signed.zip",
+            "alioth,aliothin",
+        );
+
+        let cfg = test_config(dir.path());
+        let idx = scan(dir.path(), &cfg);
+        let build = &idx[&("xiaomi".to_string(), "alioth".to_string())][0];
+        assert!(!build.mismatch);
     }
 
     #[test]
