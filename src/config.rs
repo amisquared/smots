@@ -3,11 +3,15 @@ use std::fs;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-struct Config {
-    base_url: String,
-    port: Option<u8>,
-    fh_base_url: Option<String>,
+pub struct Config {
+    pub base_url: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    pub fh_base_url: Option<String>,
+    pub builds_dir: String
 }
+
+fn default_port() -> u16 { 8080 }
 
 impl Config {
     pub fn from_string(s: &str) -> Result<Self, toml::de::Error> {
