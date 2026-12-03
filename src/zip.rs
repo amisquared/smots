@@ -1,8 +1,8 @@
-use std::{fs::File, io::Read};
+use std::{fs::File, io::Read, path::Path};
 
 use zip::ZipArchive;
 
-pub fn read_file_from_archive(zip_path: &str, file_path: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub fn read_file_from_archive(zip_path: &Path, file_path: &str) -> Result<String, Box<dyn std::error::Error>> {
     let zip_file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(zip_file)?;
     let mut target_file = archive.by_name(file_path)?;
